@@ -97,6 +97,7 @@
   };
 
   const getProductId = (item) => item.id ?? item.goods_key ?? "";
+  const getGoodsType = (item) => asText(item.goods_type);
   const getProductTitle = (item) => item.name || "";
   const getMerchant = (item) => item.user?.nickname || "";
   const getCategory = (item) => item.category?.name || "";
@@ -442,6 +443,12 @@
       data = data.filter((item) => includesText(getItemSearchText(item), filters.keyword));
     }
 
+    // 商品类型既是接口参数，也要在本地生效，
+    // 否则改完类型点「筛选当前数据」会毫无反应。
+    if (filters.goodsType) {
+      data = data.filter((item) => getGoodsType(item) === filters.goodsType);
+    }
+
     if (Number.isFinite(filters.minCost)) {
       data = data.filter((item) => {
         const cost = getCostPrice(item);
@@ -476,10 +483,8 @@
     }
 
     if (filters.connected !== "all") {
-      data = data.filter((item) => {
-        const kind = getConnectedKind(item);
-        return kind === "unknown" || kind === filters.connected;
-      });
+      // getConnectedKind 只会返回 linked / unlinked，没有 unknown 这种中间态。
+      data = data.filter((item) => getConnectedKind(item) === filters.connected);
     }
 
     if (filters.categoryKeyword) {
@@ -603,11 +608,23 @@
     render();
 
     try {
+      const seenIds = new Set();
       for (let page = 1; page <= filters.pages; page += 1) {
         setStatus(`正在请求第 ${page} / ${filters.pages} 页...`, "busy");
         const list = await fetchPage(page, filters, state.abortController.signal);
-        state.raw.push(...list);
-        state.lastSummary = `已拉取 ${state.raw.length} 条，筛选后 ${state.filtered.length} 条`;
+        // 接口分页偶尔会把同一条货源重复返回，按商品 ID 去重后再入库。
+        list.forEach((item) => {
+          const id = asText(getProductId(item));
+          if (id) {
+            if (seenIds.has(id)) {
+              return;
+            }
+            seenIds.add(id);
+          }
+          state.raw.push(item);
+        });
+        // 边拉边出结果：拉几十上百页时表格不再一直空白到最后一刻。
+        applyFilters();
 
         if (list.length < DEFAULT_FETCH_SIZE) {
           break;
@@ -615,7 +632,6 @@
       }
 
       applyFilters();
-      state.lastSummary = `已拉取 ${state.raw.length} 条，筛选后 ${state.filtered.length} 条`;
       setStatus("拉取完成", "ok");
     } catch (error) {
       if (error.name === "AbortError") {
@@ -647,6 +663,9 @@
     state.raw = [];
     state.filtered = [];
     state.currentPage = 1;
+    // 表单恢复默认后 state.pageSize 也要跟着回到 10，
+    // 否则紧接着的 render 仍按上一次的每页条数分页。
+    state.pageSize = 10;
     state.lastSummary = "暂无数据";
     setStatus("已重置");
     render();
@@ -1045,7 +1064,11 @@
     } else if (action === "expand") {
       expandPanel();
     } else if (action === "close") {
-      root.remove();
+      // 关闭是把面板整个移除，本页没有任何入口能再唤出它，所以先说清后果。
+      if (window.confirm("关闭后本页不再显示货源增强筛选，需要刷新页面才能重新打开。\n\n只想收起面板请点最小化。确定关闭吗？")) {
+        state.abortController?.abort();
+        root.remove();
+      }
     } else if (action === "connect") {
       openConnectModal(findItemById(actionTarget.dataset.id));
     } else if (action === "connectClose") {
