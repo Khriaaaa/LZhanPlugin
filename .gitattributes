@@ -1,3 +1,7 @@
-# 关闭行尾自动转换：三个 L 站文件夹要求共享文件逐字节一致，
-# 任何 LF/CRLF 改写都会让 tools/sync-shared.mjs 的哈希校验失效。
-* -text
+# 文本文件统一以 LF 存储和签出。
+# 三个 L 站文件夹要求共享文件逐字节一致，行尾混用会让
+# tools/sync-shared.mjs 的哈希校验报出假差异，也会让 diff 被整个文件的改写淹没。
+* text=auto eol=lf
+
+*.png binary
+*.zip binary
