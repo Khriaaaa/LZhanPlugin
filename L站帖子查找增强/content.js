@@ -513,6 +513,21 @@
     });
   };
 
+  const deleteAiAssessmentsFromDatabase = async (topicIds) => {
+    if (!topicIds || !topicIds.length) {
+      return;
+    }
+    const database = await getTopicDatabase();
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(AI_ASSESSMENT_STORE_NAME, "readwrite");
+      const store = transaction.objectStore(AI_ASSESSMENT_STORE_NAME);
+      topicIds.forEach((topicId) => store.delete(String(topicId)));
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error("AI assessment delete failed"));
+      transaction.onabort = () => reject(transaction.error || new Error("AI assessment delete aborted"));
+    });
+  };
+
   const clearAiAssessmentsDatabase = async () => {
     const database = await getTopicDatabase();
     await new Promise((resolve, reject) => {
@@ -647,6 +662,7 @@
       advancedOpen: false,
       refreshState: "idle",
       refreshIntervalMs: 15000,
+      refreshAutoPaused: false,
       lastFetchedAt: 0,
       batchState: "idle",
       batchRangeDays: 3,
@@ -655,6 +671,7 @@
       batchTopicsFetched: 0,
       batchOldestReachedAt: 0,
       batchPausedAt: 0,
+      batchCutoffAt: 0,
       pageIndexBase: 1,
       resultPage: 1,
       resultPageSize: 20,
@@ -701,6 +718,7 @@
         advancedOpen: state.advancedOpen,
         refreshState: state.refresh?.state || "idle",
         refreshIntervalMs: state.refresh?.intervalMs || 15000,
+        refreshAutoPaused: Boolean(state.refresh?.autoPaused),
         enabled: state.enabled,
         collapsed: state.collapsed,
         position: state.position,
@@ -712,6 +730,7 @@
         batchTopicsFetched: state.batch?.topicsFetched || 0,
         batchOldestReachedAt: state.batch?.oldestReachedAt || 0,
         batchPausedAt: state.batch?.pausedAt || 0,
+        batchCutoffAt: state.batch?.cutoffAt || 0,
         pageIndexBase: 0,
         resultPage: state.resultPage || 1,
         resultPageSize: state.resultPageSize || 20,
@@ -780,6 +799,8 @@
         fetching: false,
         abortController: null,
         lastFetchedAt: Number(saved.lastFetchedAt) || 0,
+        // 批量获取会临时暂停持续拉取；记住这件事，批量结束后才知道要不要恢复。
+        autoPaused: Boolean(saved.refreshAutoPaused),
         error: ""
       },
       batch: {
@@ -793,7 +814,8 @@
         topUp: false,
         fetching: false,
         abortController: null,
-        cutoffAt: 0,
+        // 截止时间在任务开始时锚定并持久化，暂停或刷新页面后继续不会让时间窗口缩水。
+        cutoffAt: Math.max(0, Number(saved.batchCutoffAt) || 0),
         error: "",
         notice: ""
       },
@@ -1904,6 +1926,23 @@
       }
     };
 
+    // 批量获取期间持续拉取被临时切到暂停，批量一结束就要还原，
+    // 否则用户自己开的开关会被静默关掉而没有任何提示。
+    const resumeAutoPausedRefresh = () => {
+      const refresh = state.refresh;
+      if (!refresh.autoPaused || state.destroyed || !state.enabled) {
+        return;
+      }
+      refresh.autoPaused = false;
+      if (refresh.state !== "paused") {
+        return;
+      }
+      refresh.state = "running";
+      saveSettings(state);
+      updateRefreshUI("批量获取已结束，持续拉取已自动恢复");
+      fetchLatestTopics();
+    };
+
     const fetchBatchTopics = async () => {
       const batch = state.batch;
       if (state.destroyed || !state.enabled || batch.state !== "running" || batch.fetching) {
@@ -1914,7 +1953,10 @@
       batch.notice = "";
       const controller = new AbortController();
       batch.abortController = controller;
-      batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
+      if (!batch.cutoffAt) {
+        // 兼容 2.5.1 及更早版本遗留的、没有锚定过截止时间的任务。
+        batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
+      }
       let rateLimitRetries = 0;
       let htmlSignature = "";
       updateBatchUI();
@@ -2010,6 +2052,9 @@
         saveSettings(state);
         updateBatchUI();
         scheduleRefresh();
+        if (batch.state !== "running") {
+          resumeAutoPausedRefresh();
+        }
       }
     };
 
@@ -2021,15 +2066,19 @@
         batch.topicsFetched = 0;
         batch.oldestReachedAt = 0;
         batch.topUp = false;
+        // 只在开新任务时锚定截止时间：继续旧任务必须沿用原来的时间窗口，
+        // 否则暂停越久窗口越短，会漏掉范围内更早的帖子。
+        batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
       } else if (batch.pausedAt && Date.now() - batch.pausedAt > BATCH_TOPUP_AFTER_MS) {
         batch.topUp = true;
       }
       batch.pausedAt = 0;
       batch.state = "running";
       batch.error = "";
-      // 批量获取时暂停持续拉取，避免同时请求触发限流。
+      // 批量获取时暂停持续拉取，避免同时请求触发限流；批量结束后自动恢复。
       if (state.refresh.state === "running") {
         state.refresh.state = "paused";
+        state.refresh.autoPaused = true;
         clearRefreshTimer();
         state.refresh.abortController?.abort();
       }
@@ -2304,6 +2353,8 @@
         return;
       }
       state.refresh.state = state.refresh.state === "running" ? "paused" : "running";
+      // 用户手动接管后，批量结束时不再自动改动这个开关。
+      state.refresh.autoPaused = false;
       saveSettings(state);
       updateRefreshUI();
       if (state.refresh.state === "running") {
@@ -2338,6 +2389,8 @@
         }
         if (state.batch.state === "running") {
           fetchBatchTopics();
+        } else {
+          resumeAutoPausedRefresh();
         }
       }
     };
@@ -3340,6 +3393,7 @@
           state.batch.pagesFetched = 0;
           state.batch.topicsFetched = 0;
           state.batch.oldestReachedAt = 0;
+          state.batch.cutoffAt = 0;
         }
         saveSettings(state);
         updateBatchUI();
@@ -3648,9 +3702,19 @@
         }
       });
       if (dropIds.length) {
-        dropIds.forEach((id) => state.remoteMap.delete(id));
+        // 帖子被清理后，它的规则评分缓存和 AI 评分都没有归属了；
+        // 一起删掉，否则这两份缓存会随着长期使用无上限增长。
+        const orphanAiIds = [];
+        dropIds.forEach((id) => {
+          state.remoteMap.delete(id);
+          valueScoreCache.delete(id);
+          if (state.ai.assessments.delete(id)) {
+            orphanAiIds.push(id);
+          }
+        });
         state.remoteVersion += 1;
         deleteTopicsFromDatabase(dropIds).catch(() => {});
+        deleteAiAssessmentsFromDatabase(orphanAiIds).catch(() => {});
       }
     };
 
@@ -3689,13 +3753,14 @@
           localStorage.removeItem(LEGACY_REMOTE_TOPICS_KEY);
         } catch (_) {}
       }
-      pruneStoredTopics();
-      applyCategoryNames();
+      // 先装载 AI 评分再清理，pruneStoredTopics 才能顺带删掉失去归属的评分。
       storedAssessments.forEach((assessment) => {
         if (assessment?.topicId) {
           state.ai.assessments.set(String(assessment.topicId), assessment);
         }
       });
+      pruneStoredTopics();
+      applyCategoryNames();
       state.hydrated = true;
       updateBatchUI();
       updateAiUI();
