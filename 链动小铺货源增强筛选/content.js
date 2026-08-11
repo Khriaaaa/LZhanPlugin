@@ -609,6 +609,7 @@
 
     try {
       const seenIds = new Set();
+      let lastRenderAt = 0;
       for (let page = 1; page <= filters.pages; page += 1) {
         setStatus(`正在请求第 ${page} / ${filters.pages} 页...`, "busy");
         const list = await fetchPage(page, filters, state.abortController.signal);
@@ -623,8 +624,12 @@
           }
           state.raw.push(item);
         });
-        // 边拉边出结果：拉几十上百页时表格不再一直空白到最后一刻。
-        applyFilters();
+        // 边拉边出结果，表格不再一直空白到最后一刻；
+        // 但按 400ms 节流，拉几百页时不必每页都把全量数据重新筛选排序一遍。
+        if (Date.now() - lastRenderAt > 400) {
+          lastRenderAt = Date.now();
+          applyFilters();
+        }
 
         if (list.length < DEFAULT_FETCH_SIZE) {
           break;
