@@ -1,0 +1,12 @@
+L 站帖子查找增强（Firefox 版）安装说明
+
+Firefox 桌面临时安装：
+
+1. 打开 Firefox，访问 about:debugging#/runtime/this-firefox
+2. 点击“临时载入附加组件”
+3. 选择本文件所在目录中的 manifest.json
+4. 打开或刷新 https://linux.do/latest
+
+注意：临时附加组件通常会在 Firefox 重启后失效，需要重新载入。
+
+DeepSeek 精排：在工作台点击“配置 DeepSeek API”，在扩展设置页输入 API Key 并保存；只有开始 AI 精排时才会调用接口。

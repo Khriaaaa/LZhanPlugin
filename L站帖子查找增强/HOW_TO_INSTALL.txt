@@ -1,0 +1,11 @@
+L 站帖子查找增强 v2.5 安装说明（Chrome / Edge）
+
+1. 打开 chrome://extensions/（Edge 为 edge://extensions/）
+2. 开启右上角的“开发者模式”
+3. 点击“加载已解压的扩展程序”
+4. 选择本文件所在目录
+5. 打开或刷新 https://linux.do/latest
+
+如果之前装过旧版本，加载后在扩展页点一下“重新加载”，再刷新 L 站页面即可。
+
+DeepSeek 精排：在工作台点击“配置 DeepSeek API”，在新打开的扩展设置页输入 API Key 并保存；只有开始 AI 精排时才会调用接口。

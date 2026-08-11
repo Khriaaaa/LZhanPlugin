@@ -1,0 +1,8 @@
+# 操作系统与编辑器
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+
+# 打包产物（用 tools/pack.mjs 重新生成）
+dist/
