@@ -513,6 +513,21 @@
     });
   };
 
+  const deleteAiAssessmentsFromDatabase = async (topicIds) => {
+    if (!topicIds || !topicIds.length) {
+      return;
+    }
+    const database = await getTopicDatabase();
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(AI_ASSESSMENT_STORE_NAME, "readwrite");
+      const store = transaction.objectStore(AI_ASSESSMENT_STORE_NAME);
+      topicIds.forEach((topicId) => store.delete(String(topicId)));
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error || new Error("AI assessment delete failed"));
+      transaction.onabort = () => reject(transaction.error || new Error("AI assessment delete aborted"));
+    });
+  };
+
   const clearAiAssessmentsDatabase = async () => {
     const database = await getTopicDatabase();
     await new Promise((resolve, reject) => {
@@ -647,6 +662,7 @@
       advancedOpen: false,
       refreshState: "idle",
       refreshIntervalMs: 15000,
+      refreshAutoPaused: false,
       lastFetchedAt: 0,
       batchState: "idle",
       batchRangeDays: 3,
@@ -655,6 +671,7 @@
       batchTopicsFetched: 0,
       batchOldestReachedAt: 0,
       batchPausedAt: 0,
+      batchCutoffAt: 0,
       pageIndexBase: 1,
       resultPage: 1,
       resultPageSize: 20,
@@ -701,6 +718,7 @@
         advancedOpen: state.advancedOpen,
         refreshState: state.refresh?.state || "idle",
         refreshIntervalMs: state.refresh?.intervalMs || 15000,
+        refreshAutoPaused: Boolean(state.refresh?.autoPaused),
         enabled: state.enabled,
         collapsed: state.collapsed,
         position: state.position,
@@ -712,6 +730,7 @@
         batchTopicsFetched: state.batch?.topicsFetched || 0,
         batchOldestReachedAt: state.batch?.oldestReachedAt || 0,
         batchPausedAt: state.batch?.pausedAt || 0,
+        batchCutoffAt: state.batch?.cutoffAt || 0,
         pageIndexBase: 0,
         resultPage: state.resultPage || 1,
         resultPageSize: state.resultPageSize || 20,
@@ -780,6 +799,8 @@
         fetching: false,
         abortController: null,
         lastFetchedAt: Number(saved.lastFetchedAt) || 0,
+        // 批量获取会临时暂停持续拉取；记住这件事，批量结束后才知道要不要恢复。
+        autoPaused: Boolean(saved.refreshAutoPaused),
         error: ""
       },
       batch: {
@@ -793,7 +814,8 @@
         topUp: false,
         fetching: false,
         abortController: null,
-        cutoffAt: 0,
+        // 截止时间在任务开始时锚定并持久化，暂停或刷新页面后继续不会让时间窗口缩水。
+        cutoffAt: Math.max(0, Number(saved.batchCutoffAt) || 0),
         error: "",
         notice: ""
       },
@@ -820,7 +842,6 @@
       },
       position: saved.position,
       topics: [],
-      originalDisplay: new Map(),
       observer: null,
       refreshTimer: 0,
       refreshDue: 0,
@@ -862,7 +883,7 @@
         </div>
 
         <div class="ldtf-disabled-banner" data-role="disabled-banner">
-          <span>插件已停用，原站帖子列表已恢复。</span>
+          <span>插件已停用，原站列表保持原样，星标装饰已移除。</span>
           <button type="button" data-action="toggle-enabled">启用插件</button>
         </div>
 
@@ -1473,12 +1494,8 @@
       state.refresh.timer = 0;
     };
 
-    const restoreOriginalRows = () => {
-      state.originalDisplay.forEach((display, row) => {
-        if (row.isConnected) {
-          row.style.display = display;
-        }
-      });
+    // v2.3 起插件不再隐藏或重排原站列表，停用时只需要撤掉自己加的星标装饰。
+    const removeSiteDecorations = () => {
       document.querySelectorAll(".ldtf-row-favorite").forEach((button) => button.remove());
     };
 
@@ -1503,7 +1520,17 @@
       favTools.hidden = state.view !== "favorites";
     };
 
+    // IndexedDB 读写以前是静默失败的，用户会以为帖子已经存好；
+    // 出错时把原因显示在「本地已存」那一行，而不是让它假装一切正常。
+    let storageFailure = "";
+
     const updateStoreInfo = () => {
+      if (storageFailure) {
+        storeInfo.textContent = storageFailure;
+        storeInfo.classList.add("is-error");
+        return;
+      }
+      storeInfo.classList.remove("is-error");
       let earliest = 0;
       state.remoteMap.forEach((topic) => {
         if (topic.activityAt && (!earliest || topic.activityAt < earliest)) {
@@ -1513,6 +1540,21 @@
       storeInfo.textContent = earliest
         ? `本地已存 ${remoteCount()} 条 · 最早 ${formatRelativeTime(earliest)}`
         : `本地已存 ${remoteCount()} 条`;
+    };
+
+    const reportStorageFailure = (action, error) => {
+      if (state.destroyed) {
+        return;
+      }
+      storageFailure = `${action}失败：${asText(error?.message).trim() || "浏览器存储不可用"}`;
+      updateStoreInfo();
+    };
+
+    const clearStorageFailure = () => {
+      if (storageFailure) {
+        storageFailure = "";
+        updateStoreInfo();
+      }
     };
 
     const updateRefreshUI = (message = "") => {
@@ -1850,7 +1892,9 @@
     };
 
     const persistTopics = (topics) => {
-      writeRemoteTopicsToDatabase(topics).catch(() => {});
+      writeRemoteTopicsToDatabase(topics).then(clearStorageFailure, (error) => {
+        reportStorageFailure("保存帖子到本地数据库", error);
+      });
     };
 
     const mergeFetchedTopics = (topics) => {
@@ -1904,6 +1948,23 @@
       }
     };
 
+    // 批量获取期间持续拉取被临时切到暂停，批量一结束就要还原，
+    // 否则用户自己开的开关会被静默关掉而没有任何提示。
+    const resumeAutoPausedRefresh = () => {
+      const refresh = state.refresh;
+      if (!refresh.autoPaused || state.destroyed || !state.enabled) {
+        return;
+      }
+      refresh.autoPaused = false;
+      if (refresh.state !== "paused") {
+        return;
+      }
+      refresh.state = "running";
+      saveSettings(state);
+      updateRefreshUI("批量获取已结束，持续拉取已自动恢复");
+      fetchLatestTopics();
+    };
+
     const fetchBatchTopics = async () => {
       const batch = state.batch;
       if (state.destroyed || !state.enabled || batch.state !== "running" || batch.fetching) {
@@ -1914,7 +1975,10 @@
       batch.notice = "";
       const controller = new AbortController();
       batch.abortController = controller;
-      batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
+      if (!batch.cutoffAt) {
+        // 兼容 2.5.1 及更早版本遗留的、没有锚定过截止时间的任务。
+        batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
+      }
       let rateLimitRetries = 0;
       let htmlSignature = "";
       updateBatchUI();
@@ -2010,6 +2074,9 @@
         saveSettings(state);
         updateBatchUI();
         scheduleRefresh();
+        if (batch.state !== "running") {
+          resumeAutoPausedRefresh();
+        }
       }
     };
 
@@ -2021,15 +2088,19 @@
         batch.topicsFetched = 0;
         batch.oldestReachedAt = 0;
         batch.topUp = false;
+        // 只在开新任务时锚定截止时间：继续旧任务必须沿用原来的时间窗口，
+        // 否则暂停越久窗口越短，会漏掉范围内更早的帖子。
+        batch.cutoffAt = Date.now() - batch.rangeDays * DAY_MS;
       } else if (batch.pausedAt && Date.now() - batch.pausedAt > BATCH_TOPUP_AFTER_MS) {
         batch.topUp = true;
       }
       batch.pausedAt = 0;
       batch.state = "running";
       batch.error = "";
-      // 批量获取时暂停持续拉取，避免同时请求触发限流。
+      // 批量获取时暂停持续拉取，避免同时请求触发限流；批量结束后自动恢复。
       if (state.refresh.state === "running") {
         state.refresh.state = "paused";
+        state.refresh.autoPaused = true;
         clearRefreshTimer();
         state.refresh.abortController?.abort();
       }
@@ -2058,6 +2129,16 @@
     };
 
     const clearHistory = () => {
+      const storedCount = remoteCount();
+      const scoredCount = state.ai.assessments.size;
+      if (storedCount || scoredCount) {
+        const detail = scoredCount
+          ? `${storedCount} 条本地帖子和 ${scoredCount} 条 AI 评分`
+          : `${storedCount} 条本地帖子`;
+        if (!window.confirm(`确定清空${detail}吗？\n\n收藏不会被删除，但重新浏览需要再批量获取一次。`)) {
+          return;
+        }
+      }
       state.batch.abortController?.abort();
       state.remoteMap.clear();
       valueScoreCache.clear();
@@ -2070,19 +2151,16 @@
       state.batch.topicsFetched = 0;
       state.batch.oldestReachedAt = 0;
       state.batch.pausedAt = 0;
+      state.batch.cutoffAt = 0;
       state.batch.topUp = false;
       state.batch.error = "";
       state.resultPage = 1;
       try {
         localStorage.removeItem(LEGACY_REMOTE_TOPICS_KEY);
       } catch (_) {}
-      clearRemoteTopicsDatabase().catch(() => {});
-      state.ai.state = "idle";
-      state.ai.queueIds = [];
-      state.ai.queueIndex = 0;
-      state.ai.processed = 0;
-      state.ai.assessments.clear();
-      clearAiAssessmentsDatabase().catch(() => {});
+      clearRemoteTopicsDatabase().catch((error) => reportStorageFailure("清空帖子缓存", error));
+      resetAiProgress();
+      clearAiAssessmentsDatabase().catch((error) => reportStorageFailure("清空 AI 评分", error));
       saveSettings(state);
       updateBatchUI();
       updateAiUI("帖子数据和 AI 评分已清空");
@@ -2115,11 +2193,23 @@
       }
     };
 
+    const VIEW_LABELS = {
+      all: "全部帖子",
+      favorites: "收藏",
+      "high-value": "高价值",
+      ai: "AI 精选"
+    };
+
+    // 与 refresh() 用同一套取数逻辑：「当前筛选结果」必须等于用户此刻看到的列表，
+    // 因此收藏 / 高价值 / AI 精选这三个页签自身的约束也要一起生效。
     const collectAiCandidates = () => {
       const requireFavorite = state.view === "favorites";
+      const requireHighValue = state.view === "high-value";
       const context = buildFilterContext();
-      const source = requireFavorite ? collectViewTopics() : getAllTopics();
-      let candidates = source.filter((topic) => matchesContext(topic, context, { ignoreTime: requireFavorite }));
+      let candidates = collectViewTopics().filter((topic) => matchesContext(topic, context, {
+        ignoreTime: requireFavorite,
+        requireHighValue
+      }));
       if (state.ai.range === "high-value") {
         candidates = candidates.filter((topic) => valueScoreOf(topic).score >= state.valueThreshold);
       }
@@ -2242,7 +2332,8 @@
       if (!resume) {
         const candidates = collectAiCandidates();
         if (!candidates.length) {
-          ai.error = "当前范围没有可精排的帖子";
+          const viewLabel = VIEW_LABELS[state.view] || "当前";
+          ai.error = `「${viewLabel}」页签在当前筛选与范围下没有可精排的帖子`;
           updateAiUI();
           return;
         }
@@ -2271,7 +2362,7 @@
       startAiRanking(resumable);
     };
 
-    const clearAiAssessments = () => {
+    const resetAiProgress = () => {
       state.ai.state = "idle";
       state.ai.queueIds = [];
       state.ai.queueIndex = 0;
@@ -2281,7 +2372,15 @@
       state.ai.completionTokens = 0;
       state.ai.error = "";
       state.ai.assessments.clear();
-      clearAiAssessmentsDatabase().catch(() => {});
+    };
+
+    const clearAiAssessments = () => {
+      const scoredCount = state.ai.assessments.size;
+      if (scoredCount && !window.confirm(`确定清除 ${scoredCount} 条 AI 评分吗？\n\n再次精排这些帖子会重新消耗 DeepSeek Token。`)) {
+        return;
+      }
+      resetAiProgress();
+      clearAiAssessmentsDatabase().catch((error) => reportStorageFailure("清除 AI 评分", error));
       saveSettings(state);
       updateAiUI("AI 评分已清除");
       scheduleRefresh();
@@ -2304,6 +2403,8 @@
         return;
       }
       state.refresh.state = state.refresh.state === "running" ? "paused" : "running";
+      // 用户手动接管后，批量结束时不再自动改动这个开关。
+      state.refresh.autoPaused = false;
       saveSettings(state);
       updateRefreshUI();
       if (state.refresh.state === "running") {
@@ -2323,7 +2424,7 @@
         if (state.ai.state === "running") {
           state.ai.state = "paused";
         }
-        restoreOriginalRows();
+        removeSiteDecorations();
       }
       updateEnabledUI();
       updateRefreshUI();
@@ -2338,6 +2439,8 @@
         }
         if (state.batch.state === "running") {
           fetchBatchTopics();
+        } else {
+          resumeAutoPausedRefresh();
         }
       }
     };
@@ -2394,15 +2497,28 @@
             ? parsed.favorites
             : [];
         let added = 0;
+        let noteFilled = 0;
         entries.forEach((entry) => {
           const normalized = normalizeStoredTopic({ ...entry, source: "favorite" });
-          if (normalized && !state.favorites.has(String(normalized.id))) {
-            state.favorites.set(String(normalized.id), {
+          if (!normalized) {
+            return;
+          }
+          const key = String(normalized.id);
+          const importedNote = asText(entry?.note).trim();
+          const existing = state.favorites.get(key);
+          if (!existing) {
+            state.favorites.set(key, {
               ...serializeTopic(normalized),
               favoritedAt: Number(entry?.favoritedAt) || Date.now(),
-              note: asText(entry?.note).trim()
+              note: importedNote
             });
             added += 1;
+            return;
+          }
+          // 已经收藏过的帖子不覆盖当前备注，只补上本地还空着的那些。
+          if (importedNote && !asText(existing.note).trim()) {
+            existing.note = importedNote;
+            noteFilled += 1;
           }
         });
         saveFavorites(state.favorites);
@@ -2410,7 +2526,11 @@
         state.favVersion += 1;
         decorateRows(state.topics);
         scheduleRefresh();
-        favHint.textContent = added ? `已导入 ${added} 条新收藏` : "没有新的收藏可导入";
+        const summary = [
+          added ? `新增 ${added} 条收藏` : "",
+          noteFilled ? `补齐 ${noteFilled} 条备注` : ""
+        ].filter(Boolean);
+        favHint.textContent = summary.length ? `已导入：${summary.join("，")}` : "没有新的收藏或备注可导入";
       } catch (_) {
         favHint.textContent = "导入失败：不是有效的收藏 JSON 文件";
       }
@@ -2459,7 +2579,8 @@
       .join(" ");
 
     const renderQueryChips = () => {
-      const includeTokens = parseQueryTokens(state.filters.keyword).filter((item) => !item.startsWith("-") || item === "-");
+      // 与 buildFilterContext 保持一致：孤立的 "-" 既不搜也不排除，不给它出词块。
+      const includeTokens = parseQueryTokens(state.filters.keyword).filter((item) => !item.startsWith("-"));
       const inlineExcludeTokens = parseQueryTokens(state.filters.keyword)
         .filter((item) => item.startsWith("-") && item.length > 1)
         .map((item) => item.slice(1));
@@ -2587,8 +2708,10 @@
     const buildFilterContext = () => {
       const filters = state.filters;
       const queryTokens = parseQueryTokens(filters.keyword);
+      // 孤立的 "-" 既不是搜索词也不是排除词，直接丢掉；
+      // 以前它会被当成关键词，而几乎所有链接都含 "-"，等于筛选失效。
       const keywords = queryTokens
-        .filter((token) => !token.startsWith("-") || token === "-")
+        .filter((token) => !token.startsWith("-"))
         .map(normalize)
         .filter(Boolean);
       const inlineExcluded = queryTokens
@@ -2652,9 +2775,16 @@
           return false;
         }
       }
-      for (let index = 0; index < context.excluded.length; index += 1) {
-        if (text.includes(context.excluded[index])) {
-          return false;
+      if (context.excluded.length) {
+        // 备注参与关键词搜索，排除词也必须查备注，否则同一个词在两边表现不一致。
+        const noteLower = !context.titleOnly && state.favorites.size
+          ? normalize(state.favorites.get(String(topic.id))?.note)
+          : "";
+        for (let index = 0; index < context.excluded.length; index += 1) {
+          const token = context.excluded[index];
+          if (text.includes(token) || (noteLower && noteLower.includes(token))) {
+            return false;
+          }
         }
       }
       if (context.blocked.length && topic.users.some((user) => {
@@ -3340,6 +3470,7 @@
           state.batch.pagesFetched = 0;
           state.batch.topicsFetched = 0;
           state.batch.oldestReachedAt = 0;
+          state.batch.cutoffAt = 0;
         }
         saveSettings(state);
         updateBatchUI();
@@ -3648,9 +3779,19 @@
         }
       });
       if (dropIds.length) {
-        dropIds.forEach((id) => state.remoteMap.delete(id));
+        // 帖子被清理后，它的规则评分缓存和 AI 评分都没有归属了；
+        // 一起删掉，否则这两份缓存会随着长期使用无上限增长。
+        const orphanAiIds = [];
+        dropIds.forEach((id) => {
+          state.remoteMap.delete(id);
+          valueScoreCache.delete(id);
+          if (state.ai.assessments.delete(id)) {
+            orphanAiIds.push(id);
+          }
+        });
         state.remoteVersion += 1;
-        deleteTopicsFromDatabase(dropIds).catch(() => {});
+        deleteTopicsFromDatabase(dropIds).catch((error) => reportStorageFailure("清理过期帖子", error));
+        deleteAiAssessmentsFromDatabase(orphanAiIds).catch((error) => reportStorageFailure("清理过期 AI 评分", error));
       }
     };
 
@@ -3659,13 +3800,14 @@
       let storedAssessments = [];
       try {
         storedTopics = await readRemoteTopicsFromDatabase();
-      } catch (_) {
-        // IndexedDB 不可用时继续使用内存数据。
+      } catch (error) {
+        // IndexedDB 不可用时继续使用内存数据，但必须让用户知道本地缓存读不出来。
+        reportStorageFailure("读取本地帖子缓存", error);
       }
       try {
         storedAssessments = await readAiAssessmentsFromDatabase();
       } catch (_) {
-        // AI 评分缓存不可用时仍可继续使用帖子列表。
+        // AI 评分缓存读不出来只影响精排结果展示，帖子列表仍可正常使用。
       }
       if (state.destroyed) {
         return;
@@ -3689,13 +3831,14 @@
           localStorage.removeItem(LEGACY_REMOTE_TOPICS_KEY);
         } catch (_) {}
       }
-      pruneStoredTopics();
-      applyCategoryNames();
+      // 先装载 AI 评分再清理，pruneStoredTopics 才能顺带删掉失去归属的评分。
       storedAssessments.forEach((assessment) => {
         if (assessment?.topicId) {
           state.ai.assessments.set(String(assessment.topicId), assessment);
         }
       });
+      pruneStoredTopics();
+      applyCategoryNames();
       state.hydrated = true;
       updateBatchUI();
       updateAiUI();
@@ -3747,7 +3890,7 @@
         document.removeEventListener("click", onPageClick, true);
         window.removeEventListener("resize", onViewportResize);
         prefersDarkMedia?.removeEventListener?.("change", onSchemeChange);
-        restoreOriginalRows();
+        removeSiteDecorations();
         root.remove();
       }
     };

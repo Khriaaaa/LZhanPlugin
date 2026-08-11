@@ -348,6 +348,12 @@
   margin-top: 7px;
 }
 
+/* 本地缓存读写失败时顶替「本地已存 N 条」，避免存储故障被静默忽略。 */
+#ld-topic-finder-root .ldtf-batch-foot [data-role="store-info"].is-error {
+  color: #b42318;
+  font-weight: 600;
+}
+
 #ld-topic-finder-root .ldtf-refresh-card {
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -1901,6 +1907,10 @@ tr.topic-list-item .ldtf-row-favorite:focus-visible {
 #ld-topic-finder-root.ldtf-dark .ldtf-shortcuts > span,
 #ld-topic-finder-root.ldtf-dark .ldtf-footer {
   color: var(--ldtf-muted);
+}
+
+#ld-topic-finder-root.ldtf-dark .ldtf-batch-foot [data-role="store-info"].is-error {
+  color: #fca5a5;
 }
 
 #ld-topic-finder-root.ldtf-dark .ldtf-batch-status {

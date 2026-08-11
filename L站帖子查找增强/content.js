@@ -2579,7 +2579,8 @@
       .join(" ");
 
     const renderQueryChips = () => {
-      const includeTokens = parseQueryTokens(state.filters.keyword).filter((item) => !item.startsWith("-") || item === "-");
+      // 与 buildFilterContext 保持一致：孤立的 "-" 既不搜也不排除，不给它出词块。
+      const includeTokens = parseQueryTokens(state.filters.keyword).filter((item) => !item.startsWith("-"));
       const inlineExcludeTokens = parseQueryTokens(state.filters.keyword)
         .filter((item) => item.startsWith("-") && item.length > 1)
         .map((item) => item.slice(1));

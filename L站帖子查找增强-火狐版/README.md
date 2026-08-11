@@ -1,6 +1,13 @@
-# L 站帖子查找增强 v2.5.1 - Firefox 版（帖子工作台）
+# L 站帖子查找增强 v2.5.2 - Firefox 版（帖子工作台）
 
-适用于 `https://linux.do` 的 Firefox 扩展（Manifest V3，含 gecko 配置，Firefox 142+）。功能与 Chrome 版完全一致：
+适用于 `https://linux.do` 的 Firefox 扩展（Manifest V3，含 gecko 配置，Firefox 142+）。
+
+## v2.5.2 修复
+
+- **修复后台脚本在 Firefox 上完全不启动**：之前 manifest 只声明了 `background.service_worker`，而 Firefox 至今不支持扩展 service worker（`extensions.backgroundServiceWorker.enabled` 被锁定为 `false`），后台脚本从未运行，DeepSeek 精排在火狐上必然失败。现在改为 Firefox 支持的 `background.scripts`（事件页）。`background.js` 本来就是按 service worker 的约束写的，在事件页里同样能正常工作。
+- 其余修复与 Chrome 版 v2.5.2 一致（批量获取时间窗口漂移、持续拉取被静默关闭、缓存无上限增长、AI 范围与页签不一致、破坏性操作确认、存储失败提示等），详见 `../L站帖子查找增强/README.md`。
+
+功能与 Chrome 版完全一致：
 
 - 高价值帖子提取：使用标题、分类、标签、摘要、外部资料链接和互动数据进行本地 0-100 分规则评分，重点识别资源、漏洞、安全研究、注册机、原理、方法、教程和开源内容；可在“高价值”页签按 50/60/70/80 分门槛筛选，不使用 AI、不上传内容。
 - DeepSeek 价值精排：API Key 仅由扩展后台使用，默认只保存在会话；可选择 `deepseek-chat`、`deepseek-reasoner` 或手动模型名。AI 评分缓存至 IndexedDB，支持暂停继续、AI 精选页签、AI 价值优先排序及漏洞/白嫖/羊毛偏好权重；可选补充首帖和点赞较高的两条回复。
@@ -25,4 +32,14 @@
 
 ## 权限说明
 
-仅请求 `https://linux.do/*` 主机权限，用于读取同源的主题列表接口；不收集、不上传任何数据（`data_collection_permissions: none`）。
+仅请求 `https://linux.do/*` 主机权限用于读取同源的主题列表接口，以及 `https://api.deepseek.com/*` 用于可选的 AI 精排（未填写 API Key 时不会发起任何请求）；不收集、不上传任何数据（`data_collection_permissions: none`）。
+
+## 与 Chrome 版的关系
+
+本目录的 `content.js`、`background.js`、`styles.css`、`options.*` 与 `../L站帖子查找增强/` 逐字节相同，**不要直接改这里**：先改 Chrome 目录，再在工作区根目录执行同步脚本。
+
+```bash
+node tools/sync-shared.mjs
+```
+
+只有 `manifest.json` 是本目录独有的（`background.scripts` 与 `browser_specific_settings`）。
